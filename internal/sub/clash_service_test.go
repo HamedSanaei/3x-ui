@@ -1797,3 +1797,104 @@ func TestWrappedXhttpDownloadExports(t *testing.T) {
 		t.Fatal(null)
 	}
 }
+
+func TestXhttpClashDownloadPortSerializesIntegralPorts(t *testing.T) {
+	for _, port := range []int{443, 9443, 65535} {
+		t.Run(fmt.Sprintf("port_%d", port), func(t *testing.T) {
+			raw := fmt.Sprintf(`{"network":"xhttp","xhttpSettings":{"path":"/up","extra":{"downloadSettings":{"address":"down.test","port":%d,"xhttpSettings":{"path":"/down"}}}}}`, port)
+			stream := unmarshalStreamSettings(raw)
+			xh := stream["xhttpSettings"].(map[string]any)
+			before, err := json.Marshal(xh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := buildXhttpClashOpts(xh)
+			after, err := json.Marshal(xh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(before) != string(after) {
+				t.Fatalf("source configuration changed:\nbefore=%s\nafter=%s", before, after)
+			}
+			ds, ok := opts["download-settings"].(map[string]any)
+			if !ok || ds["port"] != port {
+				t.Fatalf("download-settings port = %#v, want integer %d", ds["port"], port)
+			}
+			yamlBytes, err := marshalClashYAML(ds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(yamlBytes)
+			if !strings.Contains(text, fmt.Sprintf("port: %d\n", port)) ||
+				strings.Contains(text, fmt.Sprintf("port: %d.0", port)) {
+				t.Fatalf("download-settings port was not emitted as an integer:\n%s", text)
+			}
+		})
+	}
+}
+
+func TestXhttpClashMissingDownloadSettings(t *testing.T) {
+	stream := unmarshalStreamSettings(`{"network":"xhttp","xhttpSettings":{"path":"/up"}}`)
+	xh := stream["xhttpSettings"].(map[string]any)
+	opts := buildXhttpClashOpts(xh)
+	if _, ok := opts["download-settings"]; ok {
+		t.Fatalf("missing downloadSettings generated download-settings: %#v", opts["download-settings"])
+	}
+}
+
+func TestXhttpClashUplinkChunkSizeSerialization(t *testing.T) {
+	tests := []struct {
+		name     string
+		field    string
+		want     any
+		wantYAML string
+		present  bool
+	}{
+		{"numeric_1024", `"uplinkChunkSize":1024`, "1024", "uplink-chunk-size: '1024'", true},
+		{"numeric_max_int32", `"uplinkChunkSize":2147483647`, "2147483647", "uplink-chunk-size: '2147483647'", true},
+		{"string_1024", `"uplinkChunkSize":"1024"`, "1024", "uplink-chunk-size: '1024'", true},
+		{"range", `"uplinkChunkSize":"512-1024"`, "512-1024", "uplink-chunk-size: 512-1024", true},
+		{"numeric_zero", `"uplinkChunkSize":0`, nil, "", false},
+		{"empty_string", `"uplinkChunkSize":""`, nil, "", false},
+		{"missing", ``, nil, "", false},
+		{"fractional_legacy", `"uplinkChunkSize":1024.5`, float64(1024.5), "1024.5", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"network":"xhttp","xhttpSettings":{"path":"/up","extra":{` + tc.field + `}}}`
+			stream := unmarshalStreamSettings(raw)
+			xh := stream["xhttpSettings"].(map[string]any)
+			before, err := json.Marshal(xh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := buildXhttpClashOpts(xh)
+			after, err := json.Marshal(xh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(before) != string(after) {
+				t.Fatalf("source configuration changed:\nbefore=%s\nafter=%s", before, after)
+			}
+			got, exists := opts["uplink-chunk-size"]
+			if exists != tc.present {
+				t.Fatalf("uplink-chunk-size presence = %t, want %t (value=%#v)", exists, tc.present, got)
+			}
+			if tc.present && !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("uplink-chunk-size = %#v (%T), want %#v (%T)", got, got, tc.want, tc.want)
+			}
+			yamlBytes, err := marshalClashYAML(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(yamlBytes)
+			if tc.present {
+				if !strings.Contains(text, tc.wantYAML) {
+					t.Fatalf("serialized YAML missing %q:\n%s", tc.wantYAML, text)
+				}
+			} else if strings.Contains(text, "uplink-chunk-size") {
+				t.Fatalf("omitted uplinkChunkSize was serialized:\n%s", text)
+			}
+		})
+	}
+}

@@ -1125,6 +1125,11 @@ func xhttpClashRequestOpts(xhttp map[string]any) map[string]any {
 
 	// Non-zero value fields
 	if v, ok := nonZeroShareValue(xhttp["uplinkChunkSize"]); ok {
+		if n, isFloat := v.(float64); isFloat &&
+			n >= 1 && n <= 2147483647 &&
+			n == float64(int(n)) {
+			v = strconv.FormatFloat(n, 'f', -1, 64)
+		}
 		opts["uplink-chunk-size"] = v
 	}
 
