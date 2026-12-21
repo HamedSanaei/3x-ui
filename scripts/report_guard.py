@@ -17,12 +17,15 @@ COUNTERS = (("mutants_total", None), ("mutants_killed", "KILLED"),
             ("mutants_lived", "LIVED"), ("mutants_not_covered", "NOT COVERED"),
             ("mutants_not_viable", "NOT VIABLE"),
             ("mutants_timed_out", "TIMED OUT"), ("mutants_errored", "ERRORED"))
+MUTANTS_TOTAL_STATUSES = ("KILLED", "LIVED", "NOT VIABLE")
 
 
 def _mutant_id(file_name, m):
-    return "%s:%s:%s#%s (line %s)" % (
-        file_name, m.get("function", "?"), m.get("operator", "?"),
-        m.get("index", "?"), m.get("line", "?"))
+    ident = m.get("id")
+    if isinstance(ident, str) and ident:
+        return ident
+    return "%s:%s:%s (%s)" % (
+        file_name, m.get("line", "?"), m.get("column", "?"), m.get("type", "?"))
 
 
 def _classify(doc):
@@ -39,7 +42,11 @@ def _classify(doc):
             problems.append("files[] entry without file_name")
             continue
         n_files += 1
-        muts = entry.get("mutations", [])
+        if "mutations" not in entry:
+            problems.append("file %r: missing 'mutations' list"
+                            % entry["file_name"])
+            continue
+        muts = entry["mutations"]
         if not isinstance(muts, list):
             problems.append("file %r: 'mutations' is not a list"
                             % entry["file_name"])
@@ -50,7 +57,7 @@ def _classify(doc):
                                 % (entry["file_name"], m))
                 continue
             status = m.get("status")
-            if status not in MUTATION_STATUSES:
+            if not isinstance(status, str) or status not in MUTATION_STATUSES:
                 problems.append("file %r: unknown mutant status %r"
                                 % (entry["file_name"], status))
                 continue
@@ -60,15 +67,18 @@ def _classify(doc):
             elif status == "TIMED OUT":
                 timed_out.append(_mutant_id(entry["file_name"], m))
     discrepancies = []
+    upstream_total = sum(counts.get(status, 0)
+                         for status in MUTANTS_TOTAL_STATUSES)
     for key, status in COUNTERS:
         if key in doc:
-            expected = (sum(counts.values()) if status is None
+            expected = (upstream_total if status is None
                         else counts.get(status, 0))
             if doc[key] != expected:
                 discrepancies.append("%s: report says %s, mutations[] recount "
                                      "gives %d" % (key, doc[key], expected))
-    total = sum(counts.values())
-    details = {"files": n_files, "mutations_total": total,
+    observed_total = sum(counts.values())
+    details = {"files": n_files, "mutations_total": upstream_total,
+               "observed_mutations_total": observed_total,
                "status_counts": dict(sorted(counts.items())),
                "errored": errored, "timed_out": timed_out,
                "structure_problems": problems,
@@ -77,7 +87,7 @@ def _classify(doc):
                "test_efficacy": doc.get("test_efficacy")}
     if problems:
         return "MALFORMED", details
-    if total == 0:
+    if observed_total == 0:
         if doc.get("mutants_total") != 0 or "test_efficacy" not in doc:
             problems.append("empty files array but missing/invalid top-level "
                             "gremlins fields (mutants_total, test_efficacy)")
@@ -136,8 +146,8 @@ def guard(report_path, log_path, gremlins_exit):
     if details["counter_discrepancies"]:
         lines.append("NOTE: top-level counters diverge from mutations[]:")
         lines += ["  - " + d for d in details["counter_discrepancies"]]
-    lines += ["OK: valid report: %d mutants across %d files"
-              % (details["mutations_total"], details["files"]),
+    lines += ["OK: valid report: %d mutants observed across %d files"
+              % (details["observed_mutations_total"], details["files"]),
               "  statuses: %s" % details["status_counts"]]
     if verdict == "EXEC_ERRORS":
         lines += ["  ERRORED: %s" % details["errored"],

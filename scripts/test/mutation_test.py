@@ -210,6 +210,60 @@ class GuardTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertEqual(verdict, "MALFORMED")
 
+    def test_missing_mutations_field_is_malformed(self):
+        _write(self.report_path, json.dumps(_doc([{"file_name": "a.go"}])))
+        ok, verdict, details, _ = rg.guard(self.report_path, self.log_path, 0)
+        self.assertFalse(ok)
+        self.assertEqual(verdict, "MALFORMED")
+        self.assertIn("missing 'mutations' list", details["structure_problems"][0])
+
+    def test_mutant_id_uses_v08_id_and_fallback(self):
+        self.assertEqual(rg._mutant_id(
+            "a.go", {"id": "mutation-1", "line": 2, "column": 3,
+                     "type": "CONDITIONALS_BOUNDARY"}), "mutation-1")
+        self.assertEqual(rg._mutant_id(
+            "a.go", {"line": 2, "column": 3,
+                     "type": "CONDITIONALS_BOUNDARY"}),
+            "a.go:2:3 (CONDITIONALS_BOUNDARY)")
+        self.assertEqual(rg._mutant_id("a.go", {}), "a.go:?:? (?)")
+
+    def test_non_string_status_is_malformed(self):
+        for status in (["KILLED"], {"status": "KILLED"}, 1, None):
+            _write(self.report_path, json.dumps(_doc([{
+                "file_name": "a.go",
+                "mutations": [{"status": status, "line": 1, "column": 1,
+                               "type": "CONDITIONALS_BOUNDARY"}]}])))
+            ok, verdict, _, _ = rg.guard(self.report_path, self.log_path, 0)
+            self.assertFalse(ok)
+            self.assertEqual(verdict, "MALFORMED")
+
+    def test_v08_total_counter_uses_killed_lived_not_viable(self):
+        statuses = ["KILLED", "LIVED", "NOT VIABLE", "NOT COVERED",
+                    "ERRORED", "TIMED OUT", "RUNNABLE", "SKIPPED"]
+        files = [{"file_name": "a.go",
+                  "mutations": [_mut(status) for status in statuses]}]
+        _write(self.report_path, json.dumps(_doc(
+            files, mutants_total=3, mutants_killed=1, mutants_lived=1,
+            mutants_not_viable=1, mutants_not_covered=1,
+            mutants_timed_out=1, mutants_errored=1)))
+        ok, verdict, details, _ = rg.guard(self.report_path, self.log_path, 0)
+        self.assertTrue(ok)
+        self.assertEqual(verdict, "EXEC_ERRORS")
+        self.assertEqual(details["mutations_total"], 3)
+        self.assertEqual(details["observed_mutations_total"], len(statuses))
+        self.assertEqual(details["counter_discrepancies"], [])
+
+        _write(self.report_path, json.dumps(_doc(
+            files, mutants_total=4, mutants_killed=1, mutants_lived=1,
+            mutants_not_viable=1, mutants_not_covered=1,
+            mutants_timed_out=1, mutants_errored=1)))
+        ok, verdict, details, _ = rg.guard(self.report_path, self.log_path, 0)
+        self.assertTrue(ok)
+        self.assertEqual(verdict, "EXEC_ERRORS")
+        self.assertEqual(
+            details["counter_discrepancies"],
+            ["mutants_total: report says 4, mutations[] recount gives 3"])
+
     def test_counter_discrepancy_is_reported(self):
         files = [{"file_name": "a.go", "mutations": [_mut("KILLED")]}]
         _write(self.report_path, json.dumps(_doc(files)))
@@ -225,7 +279,7 @@ class GuardTests(unittest.TestCase):
         files = [{"file_name": "a.go",
                   "mutations": [_mut("ERRORED"), _mut("TIMED OUT")]}]
         _write(self.report_path, json.dumps(_doc(
-            files, mutants_total=2, mutants_errored=1, mutants_timed_out=1)))
+            files, mutants_total=0, mutants_errored=1, mutants_timed_out=1)))
         ok, verdict, details, lines = rg.guard(self.report_path, self.log_path,
                                                0)
         self.assertTrue(ok)
