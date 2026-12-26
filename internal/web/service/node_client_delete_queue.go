@@ -399,10 +399,16 @@ func captureNodeDeleteProvenIdentities(db *gorm.DB, inboundSvc *InboundService, 
 			}
 			emails := uniqueStrings(emailsByInbound[ibID])
 			raw := rawSettingsByID[ibID]
-			if idx := cachedIdx[ibID]; idx != nil {
+			idx := cachedIdx[ibID]
+			if idx != nil {
 				raw = idx.raw
+			} else {
+				var ok bool
+				if idx, ok = parseFastSettingsIndex(raw); !ok {
+					continue
+				}
 			}
-			byEmail, ok := extractSettingsEntriesForInbound(raw, cachedIdx[ibID], emails)
+			byEmail, ok := extractSettingsEntriesForInbound(raw, idx, emails)
 			if !ok {
 				continue
 			}
@@ -414,6 +420,8 @@ func captureNodeDeleteProvenIdentities(db *gorm.DB, inboundSvc *InboundService, 
 				for _, entry := range byEmail[email] {
 					if (entry.CreatedAt > 0 && entry.CreatedAt != rec.CreatedAt) || entry.SubID != rec.SubID {
 						driftedNodes[nodeID] = true
+						// Retain only the drift hit for this peer. Exact proof rechecks raw equality.
+						cachedIdx[ibID] = idx
 						break
 					}
 				}
@@ -743,7 +751,8 @@ func (p *nodeDeleteProvenPlan) verifyBeforeMutation(tx *gorm.DB, nodeID, current
 		}
 	}
 
-	var verified nodeDeleteVerifiedMap
+	eligible := cands[:0]
+	clientIDs := make([]int, 0, len(cands))
 	for _, c := range cands {
 		if c.proof.dbGeneration != curGen {
 			continue
@@ -756,18 +765,35 @@ func (p *nodeDeleteProvenPlan) verifyBeforeMutation(tx *gorm.DB, nodeID, current
 			continue
 		}
 
-		// Load current links on this node for this client (small indexed lookup).
-		var curLinks []struct {
-			InboundID   int
-			Incarnation string
-		}
+		eligible = append(eligible, c)
+		clientIDs = append(clientIDs, rec.Id)
+	}
+
+	// Include every current sibling on this node so a new attachment cannot hide
+	// behind the captured inbound set. Keep the recheck in the detach transaction.
+	type membership struct {
+		ClientID    int
+		InboundID   int
+		Incarnation string
+	}
+	linksByClient := make(map[int][]membership, len(clientIDs))
+	for _, batch := range chunkInts(uniqueInts(clientIDs), sqlInChunk) {
+		var rows []membership
 		if err := tx.Table("client_inbounds").
-			Select("client_inbounds.inbound_id, client_inbounds.incarnation").
+			Select("client_inbounds.client_id, client_inbounds.inbound_id, client_inbounds.incarnation").
 			Joins("JOIN inbounds ON inbounds.id = client_inbounds.inbound_id").
-			Where("client_inbounds.client_id = ? AND inbounds.node_id = ?", rec.Id, nodeID).
-			Scan(&curLinks).Error; err != nil {
+			Where("client_inbounds.client_id IN ? AND inbounds.node_id = ?", batch, nodeID).
+			Scan(&rows).Error; err != nil {
 			return nil, err
 		}
+		for _, row := range rows {
+			linksByClient[row.ClientID] = append(linksByClient[row.ClientID], row)
+		}
+	}
+
+	var verified nodeDeleteVerifiedMap
+	for _, c := range eligible {
+		curLinks := linksByClient[c.proof.clientID]
 		curIncarnation := make(map[int]string, len(curLinks))
 		foreignInbound := false
 		for _, l := range curLinks {

@@ -18,7 +18,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
 
-func countTableQueries(t *testing.T, table string, fn func()) int {
+func countTableQueries(t testing.TB, table string, fn func()) int {
 	t.Helper()
 	db := database.GetDB()
 	var n int64

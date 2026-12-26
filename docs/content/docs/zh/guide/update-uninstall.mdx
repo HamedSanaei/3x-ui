@@ -80,6 +80,12 @@ x-ui
 更新会保留你的数据库和设置。在跨大版本升级前请先做一次
 [备份](/docs/operations/backup-restore)。
 
+<Callout type="warn">
+  回退主面板版本前，请检查节点上待处理的客户端删除请求。如果请求通过备用身份绑定了接收方，
+  旧版主面板在重试时无法验证该绑定。请等待删除得到确认或请求被正常替代，隔离中的请求也不例外。
+  请勿手动清空队列。
+</Callout>
+
 <Callout type="info">
   Docker 用户的更新方式不同——拉取新镜像并重新创建容器
   （`docker compose pull && docker compose up -d`），而不是使用

@@ -174,21 +174,44 @@ func BenchmarkNodeDeleteProvenCaptureScale(b *testing.B) {
 	b.Run("ordinary_bulk50_warm_cache", func(b *testing.B) { measureCapture(b, true, bulkMap) })
 	b.Run("ordinary_bulk50_cold_cache", func(b *testing.B) { measureCapture(b, false, bulkMap) })
 
-	b.Run("drifted_single_off_writer_and_writer_recheck", func(b *testing.B) {
-		if err := db.Model(&model.ClientRecord{}).Where("id = ?", records[0].Id).Update("created_at", earlierTS).Error; err != nil {
-			b.Fatal(err)
+	measureDrift := func(b *testing.B, n int, warm bool) {
+		driftedMap := make(map[string]*model.ClientRecord, n)
+		emails := make([]string, n)
+		for i := range n {
+			rec := records[i]
+			rec.CreatedAt = earlierTS
+			driftedMap[rec.Email] = &rec
+			emails[i] = rec.Email
 		}
-		driftedRec := records[0]
-		driftedRec.CreatedAt = earlierTS
-		driftedMap := map[string]*model.ClientRecord{driftedRec.Email: &driftedRec}
-		warmCache()
-
+		for _, batch := range chunkStrings(emails, sqlInChunk) {
+			if err := db.Model(&model.ClientRecord{}).Where("email IN ?", batch).Update("created_at", earlierTS).Error; err != nil {
+				b.Fatal(err)
+			}
+		}
+		var plan *nodeDeleteProvenPlan
+		recheck := func(tx *gorm.DB) error {
+			verified, err := plan.verifyBeforeMutation(tx, nodeA.Id, peerIBIDs[0], emails)
+			if err != nil {
+				return err
+			}
+			if len(verified) != n {
+				return fmt.Errorf("verified=%d, want %d", len(verified), n)
+			}
+			return nil
+		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		var offWriterTotal, writerWaitTotal, writerHoldTotal time.Duration
 		for b.Loop() {
+			b.StopTimer()
+			if warm {
+				warmCache()
+			} else {
+				InvalidateAllInboundSettingsCache()
+			}
+			b.StartTimer()
 			t0 := time.Now()
-			plan, err := captureNodeDeleteProvenIdentities(db, is, driftedMap, peerIBIDs)
+			plan, err = captureNodeDeleteProvenIdentities(db, is, driftedMap, peerIBIDs)
 			offWriterTotal += time.Since(t0)
 			if err != nil || plan == nil {
 				b.Fatalf("drifted capture: plan=%v err=%v", plan, err)
@@ -197,14 +220,7 @@ func BenchmarkNodeDeleteProvenCaptureScale(b *testing.B) {
 			var tStart time.Time
 			if err := runSerializedTx(func(tx *gorm.DB) error {
 				tStart = time.Now()
-				verified, vErr := plan.verifyBeforeMutation(tx, nodeA.Id, peerIBIDs[0], []string{driftedRec.Email})
-				if vErr != nil {
-					return vErr
-				}
-				if len(verified) != 1 {
-					return fmt.Errorf("verified=%d, want 1", len(verified))
-				}
-				return nil
+				return recheck(tx)
 			}); err != nil {
 				b.Fatal(err)
 			}
@@ -215,5 +231,20 @@ func BenchmarkNodeDeleteProvenCaptureScale(b *testing.B) {
 		b.ReportMetric(float64(offWriterTotal.Microseconds())/float64(b.N)/1000.0, "off-writer-ms/op")
 		b.ReportMetric(float64(writerWaitTotal.Microseconds())/float64(b.N)/1000.0, "writer-admit-ms/op")
 		b.ReportMetric(float64(writerHoldTotal.Microseconds())/float64(b.N)/1000.0, "writer-hold-ms/op")
-	})
+		// Count a separate recheck so callback registration and capture SQL stay out of the measurement.
+		queries := countTableQueries(b, "client_inbounds", func() {
+			if err := runSerializedTx(recheck); err != nil {
+				b.Fatal(err)
+			}
+		})
+		b.ReportMetric(float64(queries), "membership-selects/recheck")
+	}
+	for _, n := range []int{1, 50, sqlInChunk + 1} {
+		name := fmt.Sprintf("drifted_bulk%d", n)
+		if n == 1 {
+			name = "drifted_single_off_writer_and_writer_recheck"
+		}
+		b.Run(name+"_warm_cache", func(b *testing.B) { measureDrift(b, n, true) })
+		b.Run(name+"_cold_cache", func(b *testing.B) { measureDrift(b, n, false) })
+	}
 }

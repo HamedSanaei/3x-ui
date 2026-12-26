@@ -80,6 +80,14 @@ For scripts and quick actions, `x-ui` also takes a subcommand directly:
 Updating preserves your database and settings. Take a
 [backup](/docs/operations/backup-restore) before a major-version jump.
 
+<Callout type="warn">
+  Before downgrading a master, check pending node client deletions. If a deletion
+  is bound to a receiver using an alternative identity, older masters cannot
+  verify that binding on retry. Wait for confirmed removal or a legitimate
+  replacement of the pending operation, including quarantined cases. Never
+  clear the queue manually.
+</Callout>
+
 <Callout type="info">
   Docker users update differently — pull the new image and recreate the
   container (`docker compose pull && docker compose up -d`) rather than using the

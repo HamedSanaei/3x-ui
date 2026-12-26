@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/inboundmove"
@@ -518,6 +520,104 @@ func TestNodeDeleteProvenIdentityGuardsFailClosed(t *testing.T) {
 		olderTS   = int64(1600000000000)
 	)
 
+	t.Run("bulk_membership_recheck_chunks", func(t *testing.T) {
+		setupClientNodeOrderDB(t)
+		db := database.GetDB()
+		node := seedOfflineNode(t, "chunk", "guid-chunk")
+		clients := makeNodeClients(sqlInChunk + 1)
+		emails := make([]string, len(clients))
+		for i := range clients {
+			clients[i].CreatedAt = laterTS
+			clients[i].SubID = fmt.Sprintf("chunk-%d", i)
+			emails[i] = clients[i].Email
+		}
+		ib := seedConfirmedRemoteInbound(t, node.Id, 34330, clients)
+		if err := db.Model(&model.ClientRecord{}).Where("email IN ?", emails).Update("created_at", earlierTS).Error; err != nil {
+			t.Fatal(err)
+		}
+		var rows []model.ClientRecord
+		if err := db.Where("email IN ?", emails).Find(&rows).Error; err != nil {
+			t.Fatal(err)
+		}
+		records := make(map[string]*model.ClientRecord, len(rows))
+		for i := range rows {
+			records[rows[i].Email] = &rows[i]
+		}
+		plan, err := captureNodeDeleteProvenIdentities(db, &InboundService{}, records, []int{ib.Id})
+		if err != nil || plan == nil {
+			t.Fatalf("missing drift proof: %v", err)
+		}
+		for _, n := range []int{1, 50, sqlInChunk + 1} {
+			queries := countTableQueries(t, "client_inbounds", func() {
+				if err := runSerializedTx(func(tx *gorm.DB) error {
+					verified, err := plan.verifyBeforeMutation(tx, node.Id, ib.Id, emails[:n])
+					if err == nil && len(verified) != n {
+						return fmt.Errorf("verified %d of %d", len(verified), n)
+					}
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if want := (n + sqlInChunk - 1) / sqlInChunk; queries != want {
+				t.Errorf("%d clients: got %d membership reads, want %d", n, queries, want)
+			}
+		}
+	})
+	t.Run("bulk_stale_sibling_isolated_from_valid_target", func(t *testing.T) {
+		setupClientNodeOrderDB(t)
+		useTestRuntimeManager(t)
+		db := database.GetDB()
+		clients := makeNodeClients(2)
+		stored := make(map[string]model.ClientRecord)
+		for i := range clients {
+			clients[i].SubID = fmt.Sprintf("sibling-%d", i)
+			clients[i].CreatedAt = laterTS
+			c := clients[i]
+			stored[c.Email] = model.ClientRecord{Id: 101 + i, Email: c.Email, UUID: c.ID, SubID: c.SubID, CreatedAt: laterTS}
+		}
+		peer := startBoundDeleteStubPeer(t, stored)
+		seedConfirmedRemoteInbound(t, peer.node.Id, 34331, clients)
+		sibling := seedConfirmedRemoteInbound(t, peer.node.Id, 34332, clients)
+		stale, valid := clients[0].Email, clients[1].Email
+		emails := []string{stale, valid}
+		if err := db.Model(&model.ClientRecord{}).Where("email IN ?", emails).Update("created_at", earlierTS).Error; err != nil {
+			t.Fatal(err)
+		}
+		testHookAfterDeleteProvenCapture = func() {
+			res := db.Exec("UPDATE client_inbounds SET incarnation = ? WHERE inbound_id = ? AND client_id = (SELECT id FROM clients WHERE email = ?)", "new-membership", sibling.Id, stale)
+			if res.Error != nil || res.RowsAffected != 1 {
+				t.Fatalf("change incarnation: %v", res.Error)
+			}
+		}
+		t.Cleanup(func() { testHookAfterDeleteProvenCapture = nil })
+		result, _, err := (&ClientService{}).BulkDelete(&InboundService{}, emails, false)
+		if err != nil || result.Deleted != 1 {
+			t.Fatalf("bulk result=%+v err=%v", result, err)
+		}
+		for _, email := range emails {
+			rec := stored[email]
+			fallback := ""
+			if email == valid {
+				fallback = rec.ClientDeleteIdentity()
+			}
+			rec.CreatedAt = earlierTS
+			row := requirePendingDeleteIdentities(t, peer.node.Id, email, rec.ClientDeleteIdentity(), fallback)
+			if row.RemoteRecord != nil || row.RemoteVersion != "" {
+				t.Fatal("premature binding")
+			}
+		}
+		if err := deliverNodeClientDeletes(t.Context(), peer.node.Id, peer.remote, nodeMoveFences{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(stored) != 1 || stored[stale].Email != stale || peer.deleteCalls.Load() != 1 {
+			t.Fatal("expected only the verified target to be deleted")
+		}
+		var pending int64
+		if err := db.Model(&model.NodePendingClientDelete{}).Where("node_id = ?", peer.node.Id).Count(&pending).Error; err != nil || pending != 0 {
+			t.Fatalf("remaining tickets=%d err=%v", pending, err)
+		}
+	})
 	t.Run("delta_requires_matching_volatile_baseline", func(t *testing.T) {
 		setupClientNodeOrderDB(t)
 		peer := startBoundDeleteStubPeer(t, nil)
