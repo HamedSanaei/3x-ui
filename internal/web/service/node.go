@@ -542,6 +542,11 @@ func (s *NodeService) saveNodeUpdate(db *gorm.DB, id int, in *model.Node, update
 		}
 		next := *in
 		next.Id, next.CreatedAt, next.ApiToken = current.Id, current.CreatedAt, updates["api_token"].(string)
+		prevPeer, nextPeer := *current, next
+		prevPeer.Enable, nextPeer.Enable = true, true
+		decryptToken(&prevPeer)
+		decryptToken(&nextPeer)
+		bindingChanged := !runtime.SameNodeBinding(&prevPeer, &nextPeer)
 		if nodeSelectionGrew(current, &next) {
 			updates["inbounds_adopted_at"] = 0
 		}
@@ -554,6 +559,12 @@ func (s *NodeService) saveNodeUpdate(db *gorm.DB, id int, in *model.Node, update
 			return err
 		}
 		enabledChanged = changed
+		if bindingChanged {
+			// Clear obsolete delete fallbacks without clearing inbounds.node_delivered_fp (#7764).
+			if err := clearNodePendingDeleteFallbacksTx(tx, id); err != nil {
+				return err
+			}
+		}
 		if nothingToPush {
 			return nil
 		}
@@ -1361,7 +1372,10 @@ func (s *NodeService) updateHeartbeat(ctx context.Context, id int, sampled *mode
 					if rows == 0 {
 						return nil
 					}
-					return clearNodeDeliveredFingerprintsTx(tx, id)
+					if err := clearNodeDeliveredFingerprintsTx(tx, id); err != nil {
+						return err
+					}
+					return clearNodePendingDeleteFallbacksTx(tx, id)
 				}, nil)
 				if err != nil {
 					return false, err
@@ -1405,7 +1419,10 @@ func (s *NodeService) updateHeartbeat(ctx context.Context, id int, sampled *mode
 				if err := tx.Model(model.Node{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 					return err
 				}
-				return clearNodeDeliveredFingerprintsTx(tx, id)
+				if err := clearNodeDeliveredFingerprintsTx(tx, id); err != nil {
+					return err
+				}
+				return clearNodePendingDeleteFallbacksTx(tx, id)
 			}, nil); err != nil {
 				return false, err
 			}

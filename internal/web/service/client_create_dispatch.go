@@ -201,18 +201,17 @@ func (s *ClientService) applyClientCreateBatch(ctx context.Context, nodeID int, 
 			s.recordClientNodePush(nodeID, i < len(acknowledged) && acknowledged[i] && result.DownstreamPending, result, nil)
 			continue
 		}
-		if push.advance() {
-			if pErr := advanceInboundDeliveredFingerprint(ctx, deliveredFingerprintGuard{
-				inboundID:  push.inboundID,
-				nodeID:     push.nodeID,
-				generation: generation,
-				remote:     remote,
-			}, push.prevFP, push.nextFP); pErr != nil {
-				remote.ForgetPushedInbound(push.tag)
-				logger.Warningf("client create baseline advance failed for node %d inbound %d: %v", nodeID, push.inboundID, pErr)
-				s.recordClientNodePush(nodeID, true, result, pErr)
-				continue
-			}
+		advancedVolatile := push.advance()
+		if pErr := advanceInboundDeliveredFingerprint(ctx, deliveredFingerprintGuard{
+			inboundID:  push.inboundID,
+			nodeID:     push.nodeID,
+			generation: generation,
+			remote:     remote,
+		}, push.prevFP, push.nextFP); pErr != nil && advancedVolatile {
+			remote.ForgetPushedInbound(push.tag)
+			logger.Warningf("client create baseline advance failed for node %d inbound %d: %v", nodeID, push.inboundID, pErr)
+			s.recordClientNodePush(nodeID, true, result, pErr)
+			continue
 		}
 		s.recordClientNodePush(nodeID, true, result, nil)
 	}

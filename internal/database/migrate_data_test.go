@@ -261,7 +261,11 @@ func openCopyTestDB(t *testing.T, path string) *gorm.DB {
 func TestCopyPendingClientDeletesAcceptsLegacySourceAndPreservesNewRows(t *testing.T) {
 	src := openCopyTestDB(t, t.TempDir()+"/source.db")
 	dst := openCopyTestDB(t, t.TempDir()+"/destination.db")
-	pending := &model.NodePendingClientDelete{NodeId: 1, Email: "pending@example.test", ClientId: 3, Generation: "queue-generation", LastAttemptAt: 17}
+	pending := &model.NodePendingClientDelete{
+		NodeId: 1, Email: "pending@example.test", ClientId: 3, Generation: "queue-generation",
+		LastAttemptAt: 17, Identity: strings.Repeat("a", 64),
+		FallbackIdentity: "v1:" + strings.Repeat("b", 64) + ":" + strings.Repeat("c", 64),
+	}
 	if err := dst.AutoMigrate(pending); err != nil {
 		t.Fatal(err)
 	}
@@ -280,6 +284,33 @@ func TestCopyPendingClientDeletesAcceptsLegacySourceAndPreservesNewRows(t *testi
 	var got model.NodePendingClientDelete
 	if err := dst.Take(&got).Error; err != nil || got != *pending {
 		t.Fatalf("copied delete intent = %+v, want %+v (%v)", got, pending, err)
+	}
+
+	// Copy from a legacy source table predating fallback_identity yields empty non-NULL fallback.
+	legacySrc := openCopyTestDB(t, t.TempDir()+"/legacy-source.db")
+	legacyDst := openCopyTestDB(t, t.TempDir()+"/legacy-dest.db")
+	if err := legacySrc.AutoMigrate(pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacySrc.Migrator().DropColumn(pending, "fallback_identity"); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyDst.AutoMigrate(pending); err != nil {
+		t.Fatal(err)
+	}
+	legacyRow := model.NodePendingClientDelete{
+		NodeId: 2, Email: "legacy@example.test", ClientId: 4, Generation: "legacy-gen",
+		LastAttemptAt: 19, Identity: strings.Repeat("d", 64),
+	}
+	if err := legacySrc.Omit("FallbackIdentity").Create(&legacyRow).Error; err != nil {
+		t.Fatal(err)
+	}
+	if n, err := copyTable(legacySrc, legacyDst, pending); err != nil || n != 1 {
+		t.Fatalf("copy legacy delete queue: %d rows, %v", n, err)
+	}
+	var gotLegacy model.NodePendingClientDelete
+	if err := legacyDst.Take(&gotLegacy).Error; err != nil || gotLegacy != legacyRow {
+		t.Fatalf("copied legacy row = %+v, want %+v (%v)", gotLegacy, legacyRow, err)
 	}
 }
 

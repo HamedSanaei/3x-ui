@@ -1416,6 +1416,24 @@ func (r *Remote) SupportsBoundClientDelete(ctx context.Context) (bool, error) {
 	return r.nodeSupports(ctx, wirecodec.CapBoundClientDelete)
 }
 
+// FetchPanelGuid returns the authenticated remote panel's self-reported panelGuid.
+func (r *Remote) FetchPanelGuid(ctx context.Context) (string, error) {
+	env, err := r.do(ctx, http.MethodGet, "panel/api/server/status", nil)
+	if err != nil {
+		return "", err
+	}
+	if env.pb != nil {
+		return strings.TrimSpace(env.pb.GetServerStatus().GetStatus().GetPanelGuid()), nil
+	}
+	var status struct {
+		PanelGuid string `json:"panelGuid"`
+	}
+	if err := json.Unmarshal(env.Obj, &status); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(status.PanelGuid), nil
+}
+
 // BindClientDelete resolves the expected identity before the first destructive request.
 func (r *Remote) BindClientDelete(ctx context.Context, email, identity string) (int, string, error) {
 	query := url.Values{"email": {email}, "deleteBinding": {identity}}

@@ -2125,7 +2125,7 @@ func (s *ClientService) deleteClient(ctx context.Context, inboundSvc *InboundSer
 				}
 			}
 		}
-		var proven nodeDeleteProvenMap
+		var proven *nodeDeleteProvenPlan
 		if len(remoteInboundIDs) > 0 {
 			end, allowed := BeginDatabaseWork()
 			if !allowed {

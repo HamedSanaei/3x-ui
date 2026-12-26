@@ -222,12 +222,28 @@ func TestNodePermittedReaddIdentityConvergesAndDeletes(t *testing.T) {
 	t.Run("quarantined_delete_diagnostics_and_safe_recovery", func(t *testing.T) {
 		testNodeQuarantinedDeleteDiagnosticsAndSafeRecovery(t, bin)
 	})
+}
+
+func TestNodeDeleteIdentityDriftAndOfflineBoundary(t *testing.T) {
+	bin := panelBinary(t)
+	if os.Getenv("XUI_NODE_E2E_XRAY_BINARY") == "" {
+		t.Skip("requires Xray")
+	}
+
 	t.Run("historical_earlier_created_at_drift_deletes_cleanly", func(t *testing.T) {
-		testNodeHistoricalEarlierCreatedAtDriftDeletesCleanly(t, bin)
+		testNodeHistoricalEarlierCreatedAtDriftDeletesCleanly(t, bin, bin)
 	})
 	t.Run("offline_subid_edit_before_delete_quarantines_fail_closed", func(t *testing.T) {
-		testNodeOfflineSubIDEditBeforeDeleteQuarantinesFailClosed(t, bin)
+		testNodeOfflineSubIDEditBeforeDeleteQuarantinesFailClosed(t, bin, bin)
 	})
+	if v313 := os.Getenv("XUI_NODE_E2E_V313_BINARY"); v313 != "" {
+		t.Run("v3_13_0_receiver_historical_earlier_created_at_drift_deletes_cleanly", func(t *testing.T) {
+			testNodeHistoricalEarlierCreatedAtDriftDeletesCleanly(t, bin, v313)
+		})
+		t.Run("v3_13_0_receiver_offline_subid_edit_before_delete_quarantines_fail_closed", func(t *testing.T) {
+			testNodeOfflineSubIDEditBeforeDeleteQuarantinesFailClosed(t, bin, v313)
+		})
+	}
 }
 
 func testNodePermittedReaddConvergesAndDeletes(t *testing.T, bin string) {
@@ -804,10 +820,10 @@ func importInboundForm(p *panel, payload map[string]any) {
 	}
 }
 
-func testNodeHistoricalEarlierCreatedAtDriftDeletesCleanly(t *testing.T, bin string) {
-	master := newPanel(t, bin, "hist-master")
-	peerA := newPanel(t, bin, "hist-peer-a")
-	peerB := newPanel(t, bin, "hist-peer-b")
+func testNodeHistoricalEarlierCreatedAtDriftDeletesCleanly(t *testing.T, masterBin, peerBin string) {
+	master := newPanel(t, masterBin, "hist-master")
+	peerA := newPanel(t, peerBin, "hist-peer-a")
+	peerB := newPanel(t, peerBin, "hist-peer-b")
 	tokenA := peerA.mintToken("hist-a", "node-sync")
 	tokenB := peerB.mintToken("hist-b", "node-sync")
 	peerA.start()
@@ -872,17 +888,18 @@ func testNodeHistoricalEarlierCreatedAtDriftDeletesCleanly(t *testing.T, bin str
 	detachedXUUID := uuid.NewString()
 	for _, spec := range []struct {
 		email, sub, uid string
+		peerAInboundID  int
 	}{
-		{singleEmail, "sub-hist-single", singleUUID},
-		{bulkEmail, "sub-hist-bulk", bulkUUID},
-		{detachedXEmail, "sub-hist-detx", detachedXUUID},
+		{singleEmail, "sub-hist-single", singleUUID, ibA.Id},
+		{bulkEmail, "sub-hist-bulk", bulkUUID, ibA2.Id},
+		{detachedXEmail, "sub-hist-detx", detachedXUUID, ibA.Id},
 	} {
 		c := vlessClient(spec.email)
 		c["id"] = spec.uid
 		c["subId"] = spec.sub
 		c["created_at"] = laterTS
 		master.call(http.MethodPost, "/panel/api/clients/add", map[string]any{
-			"client": c, "inboundIds": []int{ibA.Id, ibB.Id},
+			"client": c, "inboundIds": []int{spec.peerAInboundID, ibB.Id},
 		})
 	}
 
@@ -899,18 +916,20 @@ func testNodeHistoricalEarlierCreatedAtDriftDeletesCleanly(t *testing.T, bin str
 
 	eventually(t, settleTimeout, "both peers sync both clients into Settings, DB, and live Xray", func() (bool, string) {
 		pA, okA := peerA.inboundOnPort(portA)
+		pA2, okA2 := peerA.inboundOnPort(portA2)
 		pB, okB := peerB.inboundOnPort(portB)
-		if !okA || !okB || pA.client(singleEmail) == nil || pA.client(bulkEmail) == nil || pB.client(singleEmail) == nil || pB.client(bulkEmail) == nil {
+		if !okA || !okA2 || !okB || pA.client(singleEmail) == nil || pA2.client(bulkEmail) == nil || pB.client(singleEmail) == nil || pB.client(bulkEmail) == nil {
 			return false, "waiting for peer Settings"
 		}
 		presentA1, errA1 := apiA.HasInboundUser(t.Context(), singleEmail)
 		presentA2, errA2 := apiA.HasInboundUser(t.Context(), bulkEmail)
 		db, closeDB := master.openDB(true)
 		defer closeDB()
-		var dirty int64
+		var dirty, unverified int64
 		_ = db.Model(&model.Node{}).Where("config_dirty = ?", true).Count(&dirty).Error
-		return errA1 == nil && errA2 == nil && presentA1 && presentA2 && dirty == 0,
-			fmt.Sprintf("presentA=(%t,%t) dirty=%d", presentA1, presentA2, dirty)
+		_ = db.Model(&model.Node{}).Where("guid = '' OR guid IS NULL").Count(&unverified).Error
+		return errA1 == nil && errA2 == nil && presentA1 && presentA2 && dirty == 0 && unverified == 0,
+			fmt.Sprintf("presentA=(%t,%t) dirty=%d unverified=%d", presentA1, presentA2, dirty, unverified)
 	})
 
 	// Historical import onto peer B carries earlier positive CreatedAt for all three clients.
@@ -980,12 +999,13 @@ func testNodeHistoricalEarlierCreatedAtDriftDeletesCleanly(t *testing.T, bin str
 			}
 		}
 		pA, okA := peerA.inboundOnPort(portA)
+		pA2, okA2 := peerA.inboundOnPort(portA2)
 		pB, okB := peerB.inboundOnPort(portB)
 		pBImp, okBImp := peerB.inboundOnPort(portBImport)
-		if !okA || !okB || !okBImp {
+		if !okA || !okA2 || !okB || !okBImp {
 			return false, "missing peer inbound"
 		}
-		if pA.client(singleEmail) != nil || pA.client(bulkEmail) != nil || pA.client(detachedXEmail) != nil ||
+		if pA.client(singleEmail) != nil || pA2.client(bulkEmail) != nil || pA.client(detachedXEmail) != nil ||
 			pB.client(singleEmail) != nil || pB.client(bulkEmail) != nil || pB.client(detachedXEmail) != nil ||
 			pBImp.client(singleEmail) != nil || pBImp.client(bulkEmail) != nil || pBImp.client(detachedXEmail) != nil {
 			return false, "client still present in peer Settings"
@@ -1024,10 +1044,10 @@ func testNodeHistoricalEarlierCreatedAtDriftDeletesCleanly(t *testing.T, bin str
 	}
 }
 
-func testNodeOfflineSubIDEditBeforeDeleteQuarantinesFailClosed(t *testing.T, bin string) {
-	master := newPanel(t, bin, "offsub-master")
-	peerA := newPanel(t, bin, "offsub-peer-a")
-	peerB := newPanel(t, bin, "offsub-peer-b")
+func testNodeOfflineSubIDEditBeforeDeleteQuarantinesFailClosed(t *testing.T, masterBin, peerBin string) {
+	master := newPanel(t, masterBin, "offsub-master")
+	peerA := newPanel(t, peerBin, "offsub-peer-a")
+	peerB := newPanel(t, peerBin, "offsub-peer-b")
 	tokenA := peerA.mintToken("offsub-a", "node-sync")
 	tokenB := peerB.mintToken("offsub-b", "node-sync")
 	peerA.start()

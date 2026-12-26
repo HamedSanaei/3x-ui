@@ -249,9 +249,7 @@ func advancePushedInbound(ctx context.Context, rt runtime.Runtime, prevSettings,
 	prev.Settings = prevSettings
 	pushed := *ib
 	pushed.Settings = pushedSettings
-	if !rem.AdvancePushedInbound(&prev, &pushed) {
-		return true
-	}
+	advancedVolatile := rem.AdvancePushedInbound(&prev, &pushed)
 	if ib.NodeID == nil {
 		return true
 	}
@@ -260,9 +258,12 @@ func advancePushedInbound(ctx context.Context, rt runtime.Runtime, prevSettings,
 	prevFP := runtime.InboundWireFingerprint(&prev, nodeID)
 	nextFP := runtime.InboundWireFingerprint(&pushed, nodeID)
 	if err := advanceInboundDeliveredFingerprint(ctx, guard, prevFP, nextFP); err != nil {
-		rem.ForgetPushedInbound(ib.Tag)
-		logger.Warningf("client push baseline advance failed for node %d inbound %d: %v", nodeID, ib.Id, err)
-		return false
+		if advancedVolatile {
+			rem.ForgetPushedInbound(ib.Tag)
+			logger.Warningf("client push baseline advance failed for node %d inbound %d: %v", nodeID, ib.Id, err)
+			return false
+		}
+		return true
 	}
 	return true
 }
@@ -1508,7 +1509,7 @@ func (s *ClientService) DelInboundClientByEmail(inboundSvc *InboundService, inbo
 	return s.delInboundClientByEmail(context.Background(), inboundSvc, inboundId, email, keepTraffic, fullDelete, nil)
 }
 
-func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc *InboundService, inboundId int, email string, keepTraffic, fullDelete bool, target *clientDeleteTarget, proven ...nodeDeleteProvenMap) (restartNeeded bool, saveErr error) {
+func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc *InboundService, inboundId int, email string, keepTraffic, fullDelete bool, target *clientDeleteTarget, proven ...*nodeDeleteProvenPlan) (restartNeeded bool, saveErr error) {
 	defer InvalidateSubData()
 	mutation := beginInboundClientMutation(inboundId)
 	defer mutation.close()
@@ -1631,17 +1632,29 @@ func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc 
 	// Persist the deletion atomically, serialized against the traffic poll to
 	// avoid the cross-transaction lock-order deadlock (runSerializedTx).
 	var pending []model.NodePendingClientDelete
+	var provenPlan *nodeDeleteProvenPlan
+	if len(proven) > 0 {
+		provenPlan = proven[0]
+	}
 	work := nodeClientDelta
 	if fullDelete {
 		work = nodeFullClientDelete
 	}
-	if txErr := mutation.commit(oldInbound, work, func(tx *gorm.DB) error {
+	if txErr := mutation.commitThen(oldInbound, work, func(tx *gorm.DB) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if target != nil {
 			if err := target.check(tx, email); err != nil {
 				return err
+			}
+		}
+		var verified nodeDeleteVerifiedMap
+		if fullDelete && provenPlan != nil && oldInbound.NodeID != nil {
+			var vErr error
+			verified, vErr = provenPlan.verifyBeforeMutation(tx, *oldInbound.NodeID, inboundId, []string{email})
+			if vErr != nil {
+				return vErr
 			}
 		}
 		if !emailShared && !keepTraffic {
@@ -1663,10 +1676,14 @@ func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc 
 			return err
 		}
 		if fullDelete {
-			pending, err = queueNodeClientDeletes(tx, oldInbound.NodeID, []string{email}, proven...)
+			pending, err = queueNodeClientDeletes(tx, oldInbound.NodeID, []string{email}, verified)
 			return err
 		}
 		return nil
+	}, func() {
+		if provenPlan != nil && len(pending) > 0 {
+			provenPlan.recordCommitted(inboundId, pending)
+		}
 	}); txErr != nil {
 		return false, txErr
 	}
@@ -1721,6 +1738,9 @@ func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc 
 								return false
 							}
 							complete = complete && attempted
+						}
+						if complete && !batch.result.DownstreamPending {
+							return advancePushedInbound(ctx, rt, prevSettings, string(newSettings), oldInbound, batch)
 						}
 						return complete
 					}

@@ -47,7 +47,7 @@ type bulkDeletePlan struct {
 	// Only the serialized writer advances revisions, after this request's own commits.
 	targets map[string]clientRecordVersion
 	links   map[int]map[string]string
-	proven  nodeDeleteProvenMap
+	proven  *nodeDeleteProvenPlan
 }
 
 func (p *bulkDeletePlan) staleReason() string {
@@ -334,6 +334,7 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 	}
 
 	var pending []model.NodePendingClientDelete
+	var prevSettings string
 	var removeEmails []string
 	var next map[string]*model.ClientRecord
 	err = mutation.commitThen(inbound, nodeFullClientDelete, func(tx *gorm.DB) error {
@@ -376,10 +377,19 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 		if len(detach) == 0 {
 			return errBulkDeleteChanged
 		}
+		var verified nodeDeleteVerifiedMap
+		if plan.proven != nil && inbound.NodeID != nil {
+			var vErr error
+			verified, vErr = plan.proven.verifyBeforeMutation(tx, *inbound.NodeID, inboundID, detach)
+			if vErr != nil {
+				return vErr
+			}
+		}
 		var raw string
 		if err := tx.Model(&model.Inbound{}).Where("id = ?", inboundID).Pluck("settings", &raw).Error; err != nil {
 			return err
 		}
+		prevSettings = raw
 		inbound.Settings, removeEmails, err = bulkRemoveClientSettings(tx, inbound, raw, wanted)
 		if err != nil {
 			return err
@@ -393,7 +403,7 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 			return err
 		}
 		slices.Sort(detach)
-		pending, err = queueNodeClientDeletes(tx, inbound.NodeID, detach, plan.proven)
+		pending, err = queueNodeClientDeletes(tx, inbound.NodeID, detach, verified)
 		if err != nil {
 			return err
 		}
@@ -402,6 +412,9 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 		next, err = plan.load(tx, detach)
 		return err
 	}, func() {
+		if plan.proven != nil && len(pending) > 0 {
+			plan.proven.recordCommitted(inboundID, pending)
+		}
 		for email, row := range next {
 			plan.targets[email] = bulkDeleteVersion(row)
 		}
@@ -446,6 +459,9 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 					return false
 				}
 				complete = complete && attempted
+			}
+			if complete && !batch.result.DownstreamPending && len(pending) > 0 && prevSettings != inbound.Settings {
+				return advancePushedInbound(ctx, rt, prevSettings, inbound.Settings, inbound, batch)
 			}
 			return complete
 		})

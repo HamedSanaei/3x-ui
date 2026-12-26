@@ -712,9 +712,16 @@ func TestMasterNodeContract(t *testing.T) {
 					}
 					return nil
 				}, nil},
-				{"Bound deletion verifies an absent target without treating the unavailable runtime as complete", []string{"SupportsBoundClientDelete", "BindClientDelete", "DeleteBoundClient"}, func() error {
+				{"Bound deletion verifies an absent target without treating the unavailable runtime as complete", []string{"SupportsBoundClientDelete", "FetchPanelGuid", "BindClientDelete", "DeleteBoundClient"}, func() error {
 					if supported, err := master.SupportsBoundClientDelete(ctx); err != nil || !supported {
 						return fmt.Errorf("receiver did not advertise bound deletion")
+					}
+					guid, err := master.FetchPanelGuid(ctx)
+					if err != nil {
+						return fmt.Errorf("FetchPanelGuid: %w", err)
+					}
+					if guid == "" {
+						return fmt.Errorf("FetchPanelGuid returned empty panelGuid")
 					}
 					id, version, err := master.BindClientDelete(ctx, "c2", "")
 					if err != nil {
