@@ -249,7 +249,9 @@ func advancePushedInbound(ctx context.Context, rt runtime.Runtime, prevSettings,
 	prev.Settings = prevSettings
 	pushed := *ib
 	pushed.Settings = pushedSettings
-	advancedVolatile := rem.AdvancePushedInbound(&prev, &pushed)
+	if !rem.AdvancePushedInbound(&prev, &pushed) {
+		return true
+	}
 	if ib.NodeID == nil {
 		return true
 	}
@@ -258,12 +260,9 @@ func advancePushedInbound(ctx context.Context, rt runtime.Runtime, prevSettings,
 	prevFP := runtime.InboundWireFingerprint(&prev, nodeID)
 	nextFP := runtime.InboundWireFingerprint(&pushed, nodeID)
 	if err := advanceInboundDeliveredFingerprint(ctx, guard, prevFP, nextFP); err != nil {
-		if advancedVolatile {
-			rem.ForgetPushedInbound(ib.Tag)
-			logger.Warningf("client push baseline advance failed for node %d inbound %d: %v", nodeID, ib.Id, err)
-			return false
-		}
-		return true
+		rem.ForgetPushedInbound(ib.Tag)
+		logger.Warningf("client push baseline advance failed for node %d inbound %d: %v", nodeID, ib.Id, err)
+		return false
 	}
 	return true
 }
@@ -1738,9 +1737,6 @@ func (s *ClientService) delInboundClientByEmail(ctx context.Context, inboundSvc 
 								return false
 							}
 							complete = complete && attempted
-						}
-						if complete && !batch.result.DownstreamPending {
-							return advancePushedInbound(ctx, rt, prevSettings, string(newSettings), oldInbound, batch)
 						}
 						return complete
 					}

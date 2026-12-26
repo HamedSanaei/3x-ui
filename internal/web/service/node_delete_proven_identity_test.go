@@ -86,13 +86,17 @@ func requirePendingDeleteIdentities(t *testing.T, nodeID int, email, wantIdentit
 }
 
 type boundDeleteStubPeer struct {
-	srv         *httptest.Server
-	node        *model.Node
-	remote      *runtime.Remote
-	bindCalls   atomic.Int32
-	deleteCalls atomic.Int32
-	guidMu      sync.RWMutex
-	liveGuid    string
+	appliedSettings chan string
+	srv             *httptest.Server
+	node            *model.Node
+	remote          *runtime.Remote
+	bindCalls       atomic.Int32
+	deleteCalls     atomic.Int32
+	pendingOnce     atomic.Bool
+	loseReply       atomic.Bool
+	onStatus        func()
+	guidMu          sync.RWMutex
+	liveGuid        string
 }
 
 func (p *boundDeleteStubPeer) setLiveGuid(guid string) {
@@ -109,7 +113,7 @@ func (p *boundDeleteStubPeer) getLiveGuid() string {
 
 func startBoundDeleteStubPeer(t *testing.T, stored map[string]model.ClientRecord) *boundDeleteStubPeer {
 	t.Helper()
-	peer := &boundDeleteStubPeer{}
+	peer := &boundDeleteStubPeer{appliedSettings: make(chan string, 1)}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set(wirecodec.CapsHeader, wirecodec.CapBoundClientDelete+","+wirecodec.CapClientDeleteOutcome)
@@ -117,8 +121,21 @@ func startBoundDeleteStubPeer(t *testing.T, stored map[string]model.ClientRecord
 		switch {
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/panel/api/server/status"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"panelGuid": peer.getLiveGuid()}})
+			peer.guidMu.RLock()
+			fn := peer.onStatus
+			peer.guidMu.RUnlock()
+			if fn != nil {
+				fn()
+			}
 		case r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/panel/api/inbounds/catalog") || strings.HasPrefix(r.URL.Path, "/panel/api/inbounds/list")):
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/panel/api/inbounds/add":
+			select {
+			case peer.appliedSettings <- r.FormValue("settings"):
+			default:
+				t.Error("unexpected second full reconcile")
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/panel/api/clients/get"):
 			peer.bindCalls.Add(1)
 			wantID := r.URL.Query().Get("deleteBinding")
@@ -153,7 +170,14 @@ func startBoundDeleteStubPeer(t *testing.T, stored map[string]model.ClientRecord
 				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "msg": "incarnation changed"})
 				return
 			}
+			if peer.pendingOnce.Swap(false) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"deleteOutcome": "pending", "deletePendingReason": "downstream_pending"}})
+				return
+			}
 			delete(stored, email)
+			if peer.loseReply.Swap(false) {
+				panic(http.ErrAbortHandler)
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"deleteOutcome": "applied"}})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -494,6 +518,104 @@ func TestNodeDeleteProvenIdentityGuardsFailClosed(t *testing.T) {
 		olderTS   = int64(1600000000000)
 	)
 
+	t.Run("delta_requires_matching_volatile_baseline", func(t *testing.T) {
+		setupClientNodeOrderDB(t)
+		peer := startBoundDeleteStubPeer(t, nil)
+		ib := seedConfirmedRemoteInbound(t, peer.node.Id, 34401, makeNodeClients(1))
+		different := *ib
+		different.Settings = `{"clients":[]}`
+		peer.remote.RecordAdoptedInbound(&different)
+		for _, forget := range []bool{false, true} {
+			if forget {
+				peer.remote.ForgetPushedInbound(ib.Tag)
+			}
+			advancePushedInbound(t.Context(), peer.remote, ib.Settings, different.Settings, ib, &nodeClientBatch{generation: database.ConnectionGeneration()})
+			var got model.Inbound
+			if err := database.GetDB().Take(&got, ib.Id).Error; err != nil || got.NodeDeliveredFp != ib.NodeDeliveredFp {
+				t.Fatalf("unproven delta advanced baseline (forgotten=%v): %v", forget, err)
+			}
+		}
+	})
+	t.Run("full_delete_does_not_ack_orphan_cleanup", func(t *testing.T) {
+		setupClientNodeOrderDB(t)
+		mgr := useTestRuntimeManager(t)
+		db := database.GetDB()
+		c := model.Client{ID: uuid.NewString(), Email: "slow@x", SubID: "slow", CreatedAt: laterTS, Enable: true}
+		stored := map[string]model.ClientRecord{c.Email: {Id: 155, Email: c.Email, UUID: c.ID, SubID: c.SubID, CreatedAt: c.CreatedAt}}
+		peer := startBoundDeleteStubPeer(t, stored)
+		if err := db.Model(peer.node).Update("status", "online").Error; err != nil {
+			t.Fatal(err)
+		}
+		ib := nodeInbound(t, peer.node.Id, 34402, []model.Client{c})
+		// Mixed-case Email forces the legacy parser and its orphan sweep.
+		ib.Settings = strings.Replace(ib.Settings, "]", `,{"Email":"orphan@x"}]`, 1)
+		if _, ok := parseFastSettingsIndex(ib.Settings); ok {
+			t.Fatal("fixture did not force slow path")
+		}
+		fp := runtime.InboundWireFingerprint(ib, peer.node.Id)
+		if err := db.Model(ib).Update("settings", ib.Settings).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := setInboundDeliveredFingerprintTx(db, ib.Id, peer.node.Id, fp); err != nil {
+			t.Fatal(err)
+		}
+		remote, err := mgr.RemoteFor(peer.node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote.RecordAdoptedInbound(ib)
+		if _, err := (&ClientService{}).DeleteByEmail(&InboundService{}, c.Email, false); err != nil {
+			t.Fatal(err)
+		}
+		var got model.Inbound
+		if err := db.Take(&got, ib.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if peer.deleteCalls.Load() != 1 || len(stored) != 0 || strings.Contains(got.Settings, "orphan@x") {
+			t.Fatal("expected acknowledged delete and local orphan removal")
+		}
+		if got.NodeDeliveredFp != fp {
+			t.Fatal("target-only delete certified orphan cleanup")
+		}
+		if err := (&InboundService{}).ReconcileNode(t.Context(), remote, peer.node); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case settings := <-peer.appliedSettings:
+			if !strings.Contains(settings, `"clients":[]`) {
+				t.Fatalf("unexpected full reconcile settings: %s", settings)
+			}
+		default:
+			t.Fatal("orphan removal never delivered")
+		}
+		if err := db.Take(&got, ib.Id).Error; err != nil || got.NodeDeliveredFp == fp || got.NodeDeliveredFp == "" {
+			t.Fatalf("missing full reconcile baseline: %v", err)
+		}
+	})
+	t.Run("strict_settings_proof", func(t *testing.T) {
+		const client = `{"email":"a\u0040x","subId":"s","created_at":123}`
+		const raw = `{"clients":[{"email":"other","legacy":true},` + client + `]}`
+		stale, ok := parseFastSettingsIndex(strings.Replace(raw, "123", "456", 1))
+		if !ok {
+			t.Fatal("bad fixture")
+		}
+		entries, ok := extractSettingsEntriesForInbound(raw, stale, []string{"a@x"})
+		if !ok || len(entries["a@x"]) != 1 || entries["a@x"][0].CreatedAt != 123 {
+			t.Fatal("escaped identity or stale index")
+		}
+		for _, bad := range []string{
+			raw + "garbage", raw[:len(raw)-1] + `,"clients":[]}`, raw[:len(raw)-1] + `,"Clients":[]}`,
+			strings.Replace(raw, "123", `123,"created_at":456`, 1),
+			strings.Replace(raw, "123", `123,"subId":"other"`, 1),
+			strings.Replace(raw, "123", `123,"Email":"other"`, 1),
+			strings.Replace(raw, "legacy", "email", 1),
+			strings.Replace(raw, "other", "a@x", 1),
+		} {
+			if got, valid := extractSettingsEntriesForInbound(bad, stale, []string{"a@x"}); valid && len(got["a@x"]) != 0 {
+				t.Errorf("ambiguous settings admitted: %s", bad)
+			}
+		}
+	})
 	// HIGH 1 regressions: non-matching FP, build error, and sequential single deletes on same offline inbound fail closed.
 	t.Run("non_exact_baseline_never_proves_target_delivery", func(t *testing.T) {
 		t.Run("confirmed_without_target_then_unsent_attach_protects_distinct_receiver_record", func(t *testing.T) {
@@ -848,6 +970,92 @@ func TestNodeDeleteProvenIdentityGuardsFailClosed(t *testing.T) {
 
 	// HIGH 2b regressions: queued fallback invalidated on endpoint edit, GUID swap, live peer swap, node reuse, and downgrade/re-upgrade.
 	t.Run("queued_scoped_fallback_lifecycle_and_downgrade_safety", func(t *testing.T) {
+		for _, scenario := range []string{"restart", "lost_reply", "endpoint", "live_guid", "requeue"} {
+			t.Run("bound_"+scenario, func(t *testing.T) {
+				setupClientNodeOrderDB(t)
+				db := database.GetDB()
+				rec := model.ClientRecord{Id: 156, Email: "retry@x", CreatedAt: laterTS, SubID: "sub", UUID: uuid.NewString()}
+				stored := map[string]model.ClientRecord{rec.Email: rec}
+				peer := startBoundDeleteStubPeer(t, stored)
+				primary := rec
+				primary.CreatedAt = earlierTS
+				row := model.NodePendingClientDelete{NodeId: peer.node.Id, Email: rec.Email, Generation: uuid.NewString(), Identity: primary.ClientDeleteIdentity(), QueuedAt: 1}
+				row.FallbackIdentity = formatScopedDeleteFallback(rec.ClientDeleteIdentity(), peer.node, row.Generation, row.Identity)
+				if err := db.Create(&row).Error; err != nil {
+					t.Fatal(err)
+				}
+				peer.pendingOnce.Store(scenario != "lost_reply")
+				peer.loseReply.Store(scenario == "lost_reply")
+				result, _, err := applyNodeClientDelete(t.Context(), peer.remote, row)
+				if peer.bindCalls.Load() != 2 || peer.deleteCalls.Load() != 1 || (scenario == "lost_reply" && err == nil) || (scenario != "lost_reply" && (err != nil || !result.DownstreamPending)) {
+					t.Fatalf("first delivery: %+v %v", result, err)
+				}
+				load := func() model.NodePendingClientDelete {
+					var got model.NodePendingClientDelete
+					if err := db.Where("node_id = ? AND email = ?", row.NodeId, row.Email).Take(&got).Error; err != nil {
+						t.Fatal(err)
+					}
+					return got
+				}
+				bound := load()
+				if bound.RemoteRecord == nil || *bound.RemoteRecord != rec.Id || bound.RemoteVersion != rec.ClientDeleteVersion() {
+					t.Fatal("lost receiver binding")
+				}
+				if bound.Identity != row.Identity || bound.FallbackIdentity == "" {
+					t.Error("lost canonical identity or selected scope")
+				}
+				destination := peer
+				switch scenario {
+				case "endpoint":
+					destination = startBoundDeleteStubPeer(t, map[string]model.ClientRecord{rec.Email: rec})
+					destination.setLiveGuid(peer.node.Guid)
+					edited := *peer.node
+					edited.Port = destination.node.Port
+					if err := (&NodeService{}).Update(row.NodeId, &edited); err != nil {
+						t.Fatal(err)
+					}
+				case "live_guid":
+					peer.setLiveGuid("replacement")
+				case "requeue":
+					peer.guidMu.Lock()
+					peer.onStatus = func() {
+						if err := sameNodeClientDelete(db, row).Update("generation", "new-ticket").Error; err != nil {
+							t.Error(err)
+						}
+					}
+					peer.guidMu.Unlock()
+				}
+				n, err := loadNodeEnrollmentRow(db, row.NodeId)
+				if err != nil {
+					t.Fatal(err)
+				}
+				calls := destination.deleteCalls.Load()
+				_, _, err = applyNodeClientDelete(t.Context(), runtime.NewRemote(&n, nil), bound)
+				if peer.bindCalls.Load() != 2 || destination != peer && destination.bindCalls.Load() != 0 {
+					t.Fatal("bound retry rebound")
+				}
+				if scenario == "restart" || scenario == "lost_reply" {
+					var count int64
+					if err != nil || sameNodeClientDelete(db, row).Count(&count).Error != nil || count != 0 || len(stored) != 0 || peer.deleteCalls.Load() != 2 {
+						t.Fatalf("retry failed: %v", err)
+					}
+					return
+				}
+				if destination.deleteCalls.Load() != calls {
+					t.Fatal("destructive retry reached wrong peer or generation")
+				}
+				retained := load()
+				if scenario == "requeue" {
+					if retained.Generation != "new-ticket" || retained.RecoveryState != "" {
+						t.Fatal("superseded attempt modified new generation")
+					}
+					return
+				}
+				if err == nil || retained.RecoveryState != "receiver_identity_mismatch" || retained.FallbackIdentity != bound.FallbackIdentity || retained.RemoteRecord == nil || *retained.RemoteRecord != rec.Id || retained.RemoteVersion != rec.ClientDeleteVersion() {
+					t.Fatal("quarantine lost bound evidence")
+				}
+			})
+		}
 		t.Run("endpoint_edit_clears_fallback_keeps_delivered_fp_and_canonical_ticket", func(t *testing.T) {
 			setupClientNodeOrderDB(t)
 			useTestRuntimeManager(t)

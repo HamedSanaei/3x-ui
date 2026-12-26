@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -156,8 +155,11 @@ func clearNodePendingDeleteFallbacksTx(tx *gorm.DB, nodeID int) error {
 		return nil
 	}
 	return tx.Exec(
-		"UPDATE node_pending_client_deletes SET fallback_identity = '' WHERE node_id = ? AND fallback_identity <> ''",
-		nodeID,
+		`UPDATE node_pending_client_deletes SET
+  recovery_state = CASE WHEN remote_record IS NULL THEN recovery_state ELSE ? END,
+  fallback_identity = CASE WHEN remote_record IS NULL THEN '' ELSE fallback_identity END
+  WHERE node_id = ? AND fallback_identity <> ''`,
+		NodePendingDeleteReasonReceiverIdentityMismatch, nodeID,
 	).Error
 }
 
@@ -173,205 +175,73 @@ func loadNodeEnrollmentRow(tx *gorm.DB, nodeID int) (model.Node, error) {
 	return node, nil
 }
 
-// extractSettingsEntriesFromRaw scans only the requested emails from raw JSON
-// without allocating a full settings index across non-target clients.
-func extractSettingsEntriesFromRaw(raw string, wanted map[string]struct{}) (map[string][]provenSettingsEntry, bool) {
-	if len(wanted) == 0 || raw == "" {
-		return nil, true
+// The index validates the entire document. Inspect only target identities for
+// duplicate fields that a normal struct unmarshal would silently overwrite.
+func deleteProofEntry(raw string) (provenSettingsEntry, bool) {
+	var entry provenSettingsEntry
+	dec := json.NewDecoder(strings.NewReader(raw))
+	if _, err := dec.Token(); err != nil {
+		return entry, false
 	}
-	b := []byte(raw)
-	n := len(b)
-	i := skipJSONSpaces(b, 0)
-	if i >= n || b[i] != '{' {
-		return nil, false
-	}
-	i = skipJSONSpaces(b, i+1)
-	if i < n && b[i] == '}' {
-		return nil, true
-	}
-	out := make(map[string][]provenSettingsEntry, len(wanted))
-	for {
-		i = skipJSONSpaces(b, i)
-		if i >= n || b[i] != '"' {
-			return nil, false
+	var sub, created bool
+	for dec.More() {
+		token, err := dec.Token()
+		if err != nil {
+			return entry, false
 		}
-		kEnd, ok := skipJSONString(b, i)
-		if !ok {
-			return nil, false
-		}
-		isClients := bytes.Equal(b[i+1:kEnd-1], []byte("clients"))
-		if !isClients && bytes.IndexByte(b[i+1:kEnd-1], '\\') >= 0 {
-			if key, _, kOK := scanJSONString(b, i); kOK {
-				isClients = key == "clients"
+		key, _ := token.(string)
+		var discard json.RawMessage
+		var dest any = &discard
+		switch {
+		case key == "email":
+			dest = &entry.Email
+		case strings.EqualFold(key, "subId"):
+			if sub || key != "subId" {
+				return entry, false
 			}
-		}
-		i = skipJSONSpaces(b, kEnd)
-		if i >= n || b[i] != ':' {
-			return nil, false
-		}
-		i = skipJSONSpaces(b, i+1)
-		if i >= n {
-			return nil, false
-		}
-		if isClients && b[i] == '[' {
-			i = skipJSONSpaces(b, i+1)
-			if i < n && b[i] == ']' {
-				return out, true
+			sub = true
+			dest = &entry.SubID
+		case strings.EqualFold(key, "created_at"):
+			if created || key != "created_at" {
+				return entry, false
 			}
-			for {
-				i = skipJSONSpaces(b, i)
-				if i >= n || b[i] != '{' {
-					return nil, false
-				}
-				objStart := i
-				objEnd, matched, scanOK := scanTargetClientObject(b, objStart, wanted)
-				if !scanOK {
-					return nil, false
-				}
-				if matched {
-					var entry provenSettingsEntry
-					if err := json.Unmarshal(b[objStart:objEnd], &entry); err != nil {
-						return nil, false
-					}
-					if _, want := wanted[entry.Email]; want {
-						out[entry.Email] = append(out[entry.Email], entry)
-					}
-				}
-				i = skipJSONSpaces(b, objEnd)
-				if i < n && b[i] == ',' {
-					i++
-					continue
-				}
-				if i < n && b[i] == ']' {
-					return out, true
-				}
-				return nil, false
-			}
+			created = true
+			dest = &entry.CreatedAt
 		}
-		nextI, ok := skipJSONValue(b, i)
-		if !ok {
-			return nil, false
-		}
-		i = skipJSONSpaces(b, nextI)
-		if i < n && b[i] == ',' {
-			i++
-			continue
-		}
-		if i < n && b[i] == '}' {
-			return out, true
-		}
-		return nil, false
-	}
-}
-
-func scanTargetClientObject(b []byte, start int, wanted map[string]struct{}) (end int, matched bool, ok bool) {
-	n := len(b)
-	i := skipJSONSpaces(b, start+1)
-	if i < n && b[i] == '}' {
-		return i + 1, false, true
-	}
-	for {
-		i = skipJSONSpaces(b, i)
-		if i >= n || b[i] != '"' {
-			return 0, false, false
-		}
-		kEnd, kOK := skipJSONString(b, i)
-		if !kOK {
-			return 0, false, false
-		}
-		isEmail := bytes.Equal(b[i+1:kEnd-1], []byte("email"))
-		if !isEmail && bytes.IndexByte(b[i+1:kEnd-1], '\\') >= 0 {
-			if key, _, sOK := scanJSONString(b, i); sOK {
-				isEmail = key == "email"
-			}
-		}
-		i = skipJSONSpaces(b, kEnd)
-		if i >= n || b[i] != ':' {
-			return 0, false, false
-		}
-		i = skipJSONSpaces(b, i+1)
-		if i >= n {
-			return 0, false, false
-		}
-		if isEmail && b[i] == '"' {
-			vEnd, vOK := skipJSONString(b, i)
-			if !vOK {
-				return 0, false, false
-			}
-			inner := b[i+1 : vEnd-1]
-			if bytes.IndexByte(inner, '\\') < 0 {
-				if _, want := wanted[string(inner)]; want {
-					matched = true
-				}
-			} else if val, _, sOK := scanJSONString(b, i); sOK {
-				if _, want := wanted[val]; want {
-					matched = true
-				}
-			}
-			i = vEnd
-		} else {
-			nextI, vOK := skipJSONValue(b, i)
-			if !vOK {
-				return 0, false, false
-			}
-			i = nextI
-		}
-		i = skipJSONSpaces(b, i)
-		if i < n && b[i] == ',' {
-			i++
-			continue
-		}
-		if i < n && b[i] == '}' {
-			return i + 1, matched, true
-		}
-		return 0, false, false
-	}
-}
-
-func extractSettingsEntriesFromIdx(idx *fastSettingsIndex, emails []string) (map[string][]provenSettingsEntry, bool) {
-	out := make(map[string][]provenSettingsEntry, len(emails))
-	for _, email := range emails {
-		for _, pos := range idx.findExactPositions(email) {
-			sp := idx.spans[pos]
-			var entry provenSettingsEntry
-			if err := json.Unmarshal([]byte(idx.raw[sp.start:sp.end]), &entry); err != nil {
-				return nil, false
-			}
-			if entry.Email == email {
-				out[email] = append(out[email], entry)
-			}
+		if err := dec.Decode(dest); err != nil {
+			return entry, false
 		}
 	}
-	return out, true
+	return entry, true
 }
 
 func extractSettingsEntriesForInbound(raw string, idx *fastSettingsIndex, emails []string) (map[string][]provenSettingsEntry, bool) {
-	if len(emails) == 0 {
-		return nil, true
+	if idx == nil || idx.raw != raw {
+		var ok bool
+		idx, ok = parseFastSettingsIndex(raw)
+		if !ok {
+			return nil, false
+		}
 	}
-	if idx != nil && (raw == "" || idx.raw == raw) {
-		return extractSettingsEntriesFromIdx(idx, emails)
+	if !idx.canSplice() {
+		return nil, false
 	}
-	if raw == "" {
-		return nil, true
-	}
-	wanted := make(map[string]struct{}, len(emails))
-	for _, email := range emails {
-		wanted[email] = struct{}{}
-	}
-	if out, ok := extractSettingsEntriesFromRaw(raw, wanted); ok {
-		return out, true
-	}
-	var doc struct {
-		Clients []provenSettingsEntry `json:"clients"`
-	}
-	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+	var top map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw[:idx.arrStart]+"[]"+raw[idx.arrEnd:]), &top) != nil || hasClientsKeyAlias(top) {
 		return nil, false
 	}
 	out := make(map[string][]provenSettingsEntry, len(emails))
-	for _, entry := range doc.Clients {
-		if _, want := wanted[entry.Email]; want {
-			out[entry.Email] = append(out[entry.Email], entry)
+	for _, email := range emails {
+		if len(idx.dupEmails[strings.ToLower(email)]) != 0 {
+			return nil, false
+		}
+		for _, pos := range idx.findExactPositions(email) {
+			sp := idx.spans[pos]
+			entry, ok := deleteProofEntry(raw[sp.start:sp.end])
+			if !ok || entry.Email != email || len(out[email]) != 0 {
+				return nil, false
+			}
+			out[email] = []provenSettingsEntry{entry}
 		}
 	}
 	return out, true
@@ -528,7 +398,11 @@ func captureNodeDeleteProvenIdentities(db *gorm.DB, inboundSvc *InboundService, 
 				continue
 			}
 			emails := uniqueStrings(emailsByInbound[ibID])
-			byEmail, ok := extractSettingsEntriesForInbound(rawSettingsByID[ibID], cachedIdx[ibID], emails)
+			raw := rawSettingsByID[ibID]
+			if idx := cachedIdx[ibID]; idx != nil {
+				raw = idx.raw
+			}
+			byEmail, ok := extractSettingsEntriesForInbound(raw, cachedIdx[ibID], emails)
 			if !ok {
 				continue
 			}
@@ -1050,7 +924,7 @@ func sameNodeClientDelete(db *gorm.DB, row model.NodePendingClientDelete) *gorm.
 }
 
 // verifyNodeDeleteFallback checks durable scope, enrollment, and live peer panelGuid
-// before permitting a second BindClientDelete attempt.
+// before binding an alternative or sending a delete based on that binding.
 func verifyNodeDeleteFallback(ctx context.Context, db *gorm.DB, remote *runtime.Remote, row model.NodePendingClientDelete, primaryIdentity, encoded string) (fallbackDigest string, allow bool, clearObsolete bool, err error) {
 	fb, scope, ok := parseScopedDeleteFallback(encoded)
 	if !ok || fb == primaryIdentity {
@@ -1092,6 +966,7 @@ func applyNodeClientDelete(ctx context.Context, rt runtime.Runtime, row model.No
 	db := database.GetDB().WithContext(ctx)
 	var target struct {
 		Desired          bool
+		Identity         string
 		FallbackIdentity string
 		RemoteRecord     *int
 		RemoteVersion    string
@@ -1101,7 +976,7 @@ func applyNodeClientDelete(ctx context.Context, rt runtime.Runtime, row model.No
 		Select("EXISTS (" +
 			"SELECT 1 FROM client_inbounds JOIN inbounds ON inbounds.id = client_inbounds.inbound_id " +
 			"WHERE client_inbounds.client_id = clients.id AND inbounds.node_id = node_pending_client_deletes.node_id) AS desired, " +
-			"node_pending_client_deletes.fallback_identity, node_pending_client_deletes.remote_record, node_pending_client_deletes.remote_version, node_pending_client_deletes.recovery_state").
+			"node_pending_client_deletes.identity, node_pending_client_deletes.fallback_identity, node_pending_client_deletes.remote_record, node_pending_client_deletes.remote_version, node_pending_client_deletes.recovery_state").
 		Joins("LEFT JOIN clients ON clients.email = node_pending_client_deletes.email").
 		Limit(1).Scan(&target)
 	if result.Error != nil || result.RowsAffected == 0 {
@@ -1114,6 +989,9 @@ func applyNodeClientDelete(ctx context.Context, rt runtime.Runtime, row model.No
 		var err error
 		remote, isRemote := rt.(*runtime.Remote)
 		bound := target.RemoteRecord != nil
+		if bound && target.FallbackIdentity != "" && !isRemote {
+			return applied, false, runtime.ErrQuarantinedDeleteNeedsBoundPeer
+		}
 		if isRemote && !bound {
 			bound, err = remote.SupportsBoundClientDelete(ctx)
 			if err != nil {
@@ -1126,12 +1004,13 @@ func applyNodeClientDelete(ctx context.Context, rt runtime.Runtime, row model.No
 				if err != nil {
 					return applied, false, err
 				}
+				selected := ""
 				record, version, bindErr := remote.BindClientDelete(ctx, row.Email, identity)
 				if errors.Is(bindErr, runtime.ErrNodeDeleteBindingMismatch) &&
 					identity != "" && target.FallbackIdentity != "" {
 					fallbackDigest, allow, clearObsolete, verifyErr := verifyNodeDeleteFallback(ctx, db, remote, row, identity, target.FallbackIdentity)
 					if clearObsolete {
-						_ = sameNodeClientDelete(db, row).Update("fallback_identity", "").Error
+						_ = sameNodeClientDelete(db, row).Where("remote_record IS NULL").Update("fallback_identity", "").Error
 					}
 					if verifyErr != nil {
 						return applied, false, verifyErr
@@ -1139,7 +1018,7 @@ func applyNodeClientDelete(ctx context.Context, rt runtime.Runtime, row model.No
 					if allow {
 						record, version, bindErr = remote.BindClientDelete(ctx, row.Email, fallbackDigest)
 						if bindErr == nil {
-							identity = fallbackDigest
+							selected = target.FallbackIdentity
 						}
 					}
 				}
@@ -1151,14 +1030,41 @@ func applyNodeClientDelete(ctx context.Context, rt runtime.Runtime, row model.No
 					}
 					return applied, false, bindErr
 				}
-				bound := sameNodeClientDelete(db, row).Updates(map[string]any{
-					"identity": identity, "fallback_identity": "", "remote_record": record, "remote_version": version, "recovery_state": "",
+				ticket := sameNodeClientDelete(db, row).Where("remote_record IS NULL")
+				if selected != "" {
+					ticket = ticket.Where("fallback_identity = ? AND identity = ?", selected, identity)
+				}
+				bound := ticket.Updates(map[string]any{
+					"identity": identity, "fallback_identity": selected, "remote_record": record, "remote_version": version, "recovery_state": "",
 				})
 				if bound.Error != nil || bound.RowsAffected == 0 {
 					return applied, false, bound.Error
 				}
+				target.Identity, target.FallbackIdentity, target.RecoveryState = identity, selected, ""
 				target.RemoteRecord = &record
 				target.RemoteVersion = version
+			}
+			// A nonempty fallback on a bound ticket records which peer issued the
+			// binding. Keep the canonical identity and version until terminal delivery.
+			if target.FallbackIdentity != "" {
+				if target.RecoveryState == NodePendingDeleteReasonReceiverIdentityMismatch {
+					return applied, false, runtime.ErrNodeDeleteBindingMismatch
+				}
+				_, allow, obsolete, verifyErr := verifyNodeDeleteFallback(ctx, db, remote, row, target.Identity, target.FallbackIdentity)
+				if verifyErr != nil {
+					return applied, false, verifyErr
+				}
+				if obsolete {
+					return applied, false, errors.Join(runtime.ErrNodeDeleteBindingMismatch, quarantineNodeClientDelete(db, row, NodePendingDeleteReasonReceiverIdentityMismatch))
+				}
+				if !allow {
+					return applied, false, errDeliveredFingerprintStale
+				}
+				// The live GUID read can overlap requeue or a binding change.
+				var count int64
+				if err := sameNodeClientDelete(db, row).Where("identity = ? AND fallback_identity = ? AND remote_record = ? AND remote_version = ? AND recovery_state = ''", target.Identity, target.FallbackIdentity, *target.RemoteRecord, target.RemoteVersion).Count(&count).Error; err != nil || count == 0 {
+					return applied, false, err
+				}
 			}
 			applied, err = remote.DeleteBoundClient(ctx, row.Email, target.RemoteVersion, *target.RemoteRecord)
 		} else if target.RecoveryState != "" {

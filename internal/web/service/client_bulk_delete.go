@@ -334,7 +334,6 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 	}
 
 	var pending []model.NodePendingClientDelete
-	var prevSettings string
 	var removeEmails []string
 	var next map[string]*model.ClientRecord
 	err = mutation.commitThen(inbound, nodeFullClientDelete, func(tx *gorm.DB) error {
@@ -389,7 +388,6 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 		if err := tx.Model(&model.Inbound{}).Where("id = ?", inboundID).Pluck("settings", &raw).Error; err != nil {
 			return err
 		}
-		prevSettings = raw
 		inbound.Settings, removeEmails, err = bulkRemoveClientSettings(tx, inbound, raw, wanted)
 		if err != nil {
 			return err
@@ -459,9 +457,6 @@ func (s *ClientService) bulkDelInboundClients(inboundSvc *InboundService, inboun
 					return false
 				}
 				complete = complete && attempted
-			}
-			if complete && !batch.result.DownstreamPending && len(pending) > 0 && prevSettings != inbound.Settings {
-				return advancePushedInbound(ctx, rt, prevSettings, inbound.Settings, inbound, batch)
 			}
 			return complete
 		})
